@@ -1,0 +1,426 @@
+// KOVARO — PMS privado. Toda entidade de negócio pertence a uma Organization (organizationId obrigatório).
+// Datas de estadia são datas civis (DATE do Postgres); check-out é EXCLUSIVO.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  MANAGER
+  VIEWER
+}
+
+enum PropertyStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum SyncMode {
+  ICAL
+  BEDS24
+}
+
+enum Channel {
+  AIRBNB
+  BOOKING
+}
+
+enum SourceChannel {
+  AIRBNB
+  BOOKING
+  MANUAL
+  UNKNOWN
+}
+
+enum Provider {
+  ICAL
+  BEDS24
+  MANUAL
+}
+
+/// ACTIVE = reserva; UNKNOWN_BLOCK = indisponibilidade vinda do feed sem garantia de ser reserva; CANCELLED = cancelada/removida.
+enum ReservationState {
+  ACTIVE
+  CANCELLED
+  UNKNOWN_BLOCK
+}
+
+enum IntegrationStatus {
+  NOT_CONFIGURED
+  HEALTHY
+  DEGRADED
+  ERROR
+  MIGRATING
+  DISABLED
+}
+
+enum SyncRunStatus {
+  RUNNING
+  SUCCESS
+  FAILED
+  SKIPPED
+}
+
+enum IssueType {
+  CONFLICT
+  SYNC_FAILURE
+  INVALID_FEED
+  EMPTY_FEED
+  STALE_FEED
+}
+
+enum Severity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum FinanceKind {
+  INCOME
+  EXPENSE
+}
+
+enum Locale {
+  de
+  en
+  pt
+}
+
+model Organization {
+  id            String   @id @default(uuid()) @db.Uuid
+  name          String
+  defaultLocale Locale   @default(de)
+  currency      String   @default("EUR") @db.VarChar(3)
+  timezone      String   @default("Europe/Berlin")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  memberships  Membership[]
+  invitations  Invitation[]
+  properties   Property[]
+  connections  IntegrationConnection[]
+  financeItems FinanceEntry[]
+  auditLogs    AuditLog[]
+}
+
+model User {
+  id               String    @id @default(uuid()) @db.Uuid
+  name             String
+  email            String    @unique
+  passwordHash     String?
+  locale           Locale?
+  isPlatformAdmin  Boolean   @default(false)
+  disabledAt       DateTime?
+  lastLoginAt      DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  memberships    Membership[]
+  sessions       Session[]
+  passwordResets PasswordReset[]
+}
+
+model Membership {
+  userId         String       @db.Uuid
+  organizationId String       @db.Uuid
+  role           Role
+  createdAt      DateTime     @default(now())
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([userId, organizationId])
+  @@index([organizationId])
+}
+
+model Session {
+  id             String   @id @default(uuid()) @db.Uuid
+  tokenHash      String   @unique
+  userId         String   @db.Uuid
+  organizationId String   @db.Uuid
+  expiresAt      DateTime
+  lastSeenAt     DateTime @default(now())
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime @default(now())
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+}
+
+/// Token do convite nunca é guardado puro: só o SHA-256.
+model Invitation {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  email          String
+  role           Role
+  tokenHash      String       @unique
+  expiresAt      DateTime
+  acceptedAt     DateTime?
+  revokedAt      DateTime?
+  invitedById    String?      @db.Uuid
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId])
+}
+
+model PasswordReset {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model RateLimit {
+  key         String   @id
+  count       Int
+  windowStart DateTime
+}
+
+model Property {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @db.Uuid
+  name           String
+  nickname       String?
+  timezone       String         @default("Europe/Berlin")
+  address        String?
+  status         PropertyStatus @default(ACTIVE)
+  /// Provedor ativo do imóvel (feature flag por imóvel). Nunca dois provedores escrevendo ao mesmo tempo.
+  syncMode       SyncMode       @default(ICAL)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  listings     ChannelListing[]
+  reservations Reservation[]
+  blocks       AvailabilityBlock[]
+  syncRuns     SyncRun[]
+  issues       SyncIssue[]
+  finance      FinanceEntry[]
+
+  @@index([organizationId, status])
+}
+
+/// Um anúncio de um canal para o imóvel. URL de entrada criptografada; feed de saída por token (hash p/ lookup + cifrado p/ reexibir a quem tem permissão).
+model ChannelListing {
+  id                     String            @id @default(uuid()) @db.Uuid
+  organizationId         String            @db.Uuid
+  propertyId             String            @db.Uuid
+  channel                Channel
+  label                  String?
+  externalListingId      String?
+  icalImportUrlEncrypted String?
+  icalImportHost         String?
+  feedTokenHash          String            @unique
+  feedTokenEncrypted     String
+  feedRotatedAt          DateTime          @default(now())
+  active                 Boolean           @default(true)
+  status                 IntegrationStatus @default(NOT_CONFIGURED)
+  consecutiveFailures    Int               @default(0)
+  lastAttemptAt          DateTime?
+  lastSuccessfulSyncAt   DateTime?
+  lastChangedAt          DateTime?
+  lastFeedFetchAt        DateTime?
+  lastErrorCode          String?
+  lastEventCount         Int?
+  syncLockedUntil        DateTime?
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+
+  property     Property               @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  externalRefs ReservationExternalRef[]
+  syncRuns     SyncRun[]
+
+  @@index([organizationId])
+  @@index([propertyId])
+}
+
+model Reservation {
+  id               String           @id @default(uuid()) @db.Uuid
+  organizationId   String           @db.Uuid
+  propertyId       String           @db.Uuid
+  sourceChannel    SourceChannel
+  sourceProvider   Provider
+  checkInDate      DateTime         @db.Date
+  /// exclusiva
+  checkOutDate     DateTime         @db.Date
+  status           ReservationState
+  /// Nunca inferido de SUMMARY iCal: só por fonte estruturada ou preenchimento manual.
+  guestName        String?
+  totalAmount      Decimal?         @db.Decimal(12, 2)
+  currency         String?          @db.VarChar(3)
+  notes            String?
+  /// Bloqueio que voltou do canal como eco de algo que o próprio KOVARO publicou.
+  isEcho           Boolean          @default(false)
+  /// Reconciliação: ausente do feed desde / quantas leituras bem-sucedidas seguidas.
+  missingSince     DateTime?
+  missingCount     Int              @default(0)
+  cancelledAt      DateTime?
+  cancelReason     String?
+  lastReceivedAt   DateTime?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @updatedAt
+
+  property     Property                 @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  externalRefs ReservationExternalRef[]
+  changes      ReservationChange[]
+
+  @@index([organizationId, propertyId, checkInDate])
+  @@index([propertyId, status])
+}
+
+/// IDs externos (UID do iCal, id da API) para conciliar. scopeKey = channelListingId (iCal) ou "api:<propertyId>".
+model ReservationExternalRef {
+  id               String          @id @default(uuid()) @db.Uuid
+  reservationId    String          @db.Uuid
+  channelListingId String?         @db.Uuid
+  provider         Provider
+  scopeKey         String
+  externalId       String
+  instanceKey      String          @default("")
+  createdAt        DateTime        @default(now())
+  reservation      Reservation     @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  channelListing   ChannelListing? @relation(fields: [channelListingId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, scopeKey, externalId, instanceKey])
+  @@index([reservationId])
+}
+
+/// Histórico de alterações de estado/datas (auditoria).
+model ReservationChange {
+  id            String      @id @default(uuid()) @db.Uuid
+  reservationId String      @db.Uuid
+  kind          String
+  before        Json?
+  after         Json?
+  reason        String?
+  actorUserId   String?     @db.Uuid
+  createdAt     DateTime    @default(now())
+  reservation   Reservation @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+
+  @@index([reservationId])
+}
+
+model AvailabilityBlock {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @db.Uuid
+  propertyId     String    @db.Uuid
+  startDate      DateTime  @db.Date
+  /// exclusiva
+  endDate        DateTime  @db.Date
+  reason         String?
+  createdById    String?   @db.Uuid
+  deletedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  property       Property  @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, propertyId, startDate])
+}
+
+/// Segredos (credenciais da API) só no servidor e cifrados.
+model IntegrationConnection {
+  id                   String            @id @default(uuid()) @db.Uuid
+  organizationId       String            @db.Uuid
+  provider             Provider
+  status               IntegrationStatus @default(NOT_CONFIGURED)
+  credentialCiphertext String?
+  config               Json?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+  organization         Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, provider])
+}
+
+model SyncRun {
+  id               String          @id @default(uuid()) @db.Uuid
+  organizationId   String          @db.Uuid
+  propertyId       String          @db.Uuid
+  channelListingId String?         @db.Uuid
+  provider         Provider
+  trigger          String          @default("schedule")
+  status           SyncRunStatus
+  startedAt        DateTime        @default(now())
+  finishedAt       DateTime?
+  httpStatus       Int?
+  errorCode        String?
+  stats            Json?
+  property         Property        @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+  channelListing   ChannelListing? @relation(fields: [channelListingId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, startedAt])
+  @@index([channelListingId, startedAt])
+}
+
+model SyncIssue {
+  id             String    @id @default(uuid()) @db.Uuid
+  organizationId String    @db.Uuid
+  propertyId     String    @db.Uuid
+  type           IssueType
+  severity       Severity
+  /// Evita duplicar o mesmo alerta (ex.: par de reservas em conflito).
+  dedupeKey      String
+  details        Json
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  resolvedAt     DateTime?
+  property       Property  @relation(fields: [propertyId], references: [id], onDelete: Cascade)
+
+  @@unique([propertyId, type, dedupeKey])
+  @@index([organizationId, resolvedAt])
+}
+
+model WebhookEvent {
+  id              String    @id @default(uuid()) @db.Uuid
+  provider        Provider
+  externalEventId String?
+  payloadHash     String
+  status          String    @default("RECEIVED")
+  receivedAt      DateTime  @default(now())
+  processedAt     DateTime?
+
+  @@unique([provider, payloadHash])
+}
+
+model FinanceEntry {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  propertyId     String?      @db.Uuid
+  kind           FinanceKind
+  date           DateTime     @db.Date
+  amount         Decimal      @db.Decimal(12, 2)
+  currency       String       @default("EUR") @db.VarChar(3)
+  description    String
+  createdById    String?      @db.Uuid
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  property       Property?    @relation(fields: [propertyId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, date])
+}
+
+model AuditLog {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String?       @db.Uuid
+  actorUserId    String?       @db.Uuid
+  action         String
+  entity         String?
+  entityId       String?
+  details        Json?
+  ipAddress      String?
+  createdAt      DateTime      @default(now())
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+}
